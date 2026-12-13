@@ -1,3 +1,4 @@
+
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -20,6 +21,7 @@ params = {
     "dt": 0.02,
     "max_time": 60.0,
 }
+
 params.update({
     "low_angle": 7.0,
     "high_angle": 25.0,
@@ -36,6 +38,7 @@ params.update({
     "turn_time": 2.0,
     "speed_time": 4.0,
 })
+
 
 def aerodynamic_forces(speed, p):
     airspeed = max(speed + p["wind"], 0.0)
@@ -109,9 +112,10 @@ def simulate_ground(p):
         remaining = (lift_off_speed - speed) / p["ground_acc"]
         dt = min(p["dt"], remaining, p["max_time"] - t)
 
-        # Euler-lépés a földi mozgásra.
-        x += speed * dt
-        speed += p["ground_acc"] * dt
+        # Trapézszabály a megtett távolságra.
+        next_speed = speed + p["ground_acc"] * dt
+        x += 0.5 * (speed + next_speed) * dt
+        speed = next_speed
         t += dt
 
     return np.array(history), status
@@ -136,6 +140,8 @@ def plot_results(data):
 
     plt.tight_layout()
     plt.show()
+
+
 def smooth(value):
     value = np.clip(value, 0.0, 1.0)
     return value**2 * (3 - 2 * value)
@@ -220,31 +226,92 @@ def flight_forces(state, p):
         - weight
     ) / p["mass"]
 
-    return ax, az, airspeed, lift, lift_limit, reel_speed
+    return ax, az, airspeed, lift, lift_limit, reel_speed, tension
 
 
-def simulate_flight(ground_data, p):
+def flight_derivative(state, p):
+    x, height, vx, vz = state
+    ax, az, _, _, _, _, _ = flight_forces(state, p)
+
+    return np.array([vx, vz, ax, az])
+
+
+def euler_step(f, state, p, dt):
+    return state + dt * f(state, p)
+
+
+def rk4_step(f, state, p, dt):
+    k1 = f(state, p)
+    k2 = f(state + dt * k1 / 2, p)
+    k3 = f(state + dt * k2 / 2, p)
+    k4 = f(state + dt * k3, p)
+
+    return state + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+
+
+def release_function(state, p):
+    angle = np.degrees(
+        np.arctan2(state[1], p["distance"] - state[0])
+    )
+
+    return angle - p["release_angle"]
+
+
+def bisection(f, a, b, tol=1e-10):
+    fa, fb = f(a), f(b)
+
+    if fa == 0:
+        return a
+
+    if fb == 0:
+        return b
+
+    if not (fa < 0 < fb or fb < 0 < fa):
+        raise ValueError("The interval must contain a sign change.")
+
+    while b - a > tol:
+        c = (a + b) / 2
+        fc = f(c)
+
+        if fc == 0:
+            return c
+
+        if (fa < 0 and fc < 0) or (fa > 0 and fc > 0):
+            a, fa = c, fc
+        else:
+            b = c
+
+    return b
+
+
+def simulate_flight(ground_data, p, method=rk4_step):
     t = ground_data[-1, 0]
+
     state = np.array([
         ground_data[-1, 1], 0.0, ground_data[-1, 2], 0.0
     ])
+
     history = []
 
     while True:
         x, height, vx, vz = state
-        history.append([t, x, height, vx, vz])
 
         if not np.all(np.isfinite(state)):
+            history.append([t, x, height, vx, vz, np.nan, np.nan])
             status = "Numerical error"
             break
 
         if height < -0.01 or x >= p["distance"] or vx <= 0:
+            history.append([t, x, height, vx, vz, np.nan, np.nan])
             status = "Invalid trajectory"
             break
 
-        ax, az, airspeed, lift, lift_limit, reel_speed = flight_forces(
-            state, p
+        ax, az, airspeed, lift, lift_limit, reel_speed, tension = (
+            flight_forces(state, p)
         )
+
+        power = tension * reel_speed
+        history.append([t, x, height, vx, vz, tension, power])
 
         if airspeed > p["max_speed"]:
             status = "Speed limit exceeded"
@@ -258,8 +325,7 @@ def simulate_flight(ground_data, p):
             status = "Cable is no longer being reeled in"
             break
 
-        cable_angle = np.arctan2(height, p["distance"] - x)
-        if np.degrees(cable_angle) >= p["release_angle"]:
+        if release_function(state, p) >= 0:
             status = "Released"
             break
 
@@ -267,9 +333,21 @@ def simulate_flight(ground_data, p):
             status = "Time limit reached"
             break
 
-        # Euler-lepes a ketdimenzios mozgasra.
         dt = min(p["dt"], p["max_time"] - t)
-        state += dt * np.array([vx, vz, ax, az])
+        next_state = method(flight_derivative, state, p, dt)
+
+        # A lekapcsolási időpont pontosítása.
+        if np.all(np.isfinite(next_state)) and release_function(next_state, p) >= 0:
+
+            def event(h):
+                return release_function(
+                    method(flight_derivative, state, p, h), p
+                )
+
+            dt = bisection(event, 0.0, dt)
+            next_state = method(flight_derivative, state, p, dt)
+
+        state = next_state
         t += dt
 
     return np.array(history), status
@@ -281,7 +359,9 @@ def plot_launch(ground_data, flight_data, p):
     axes[0].plot(
         ground_data[:, 1], np.zeros(len(ground_data)), color="tab:blue"
     )
-    axes[0].plot(flight_data[:, 1], flight_data[:, 2], color="tab:blue")
+    axes[0].plot(
+        flight_data[:, 1], flight_data[:, 2], color="tab:blue"
+    )
     axes[0].axhline(
         p["transition_height"], color="gray", linestyle="--"
     )
@@ -293,8 +373,13 @@ def plot_launch(ground_data, flight_data, p):
     airspeed = np.hypot(
         flight_data[:, 3] + p["wind"], flight_data[:, 4]
     )
-    axes[1].plot(ground_data[:, 0], ground_data[:, 3], color="tab:blue")
-    axes[1].plot(flight_data[:, 0], airspeed, color="tab:blue")
+
+    axes[1].plot(
+        ground_data[:, 0], ground_data[:, 3], color="tab:blue"
+    )
+    axes[1].plot(
+        flight_data[:, 0], airspeed, color="tab:blue"
+    )
     axes[1].set_xlabel("Time (s)")
     axes[1].set_ylabel("Airspeed (m/s)")
 
@@ -303,6 +388,87 @@ def plot_launch(ground_data, flight_data, p):
 
     plt.tight_layout()
     plt.show()
+
+
+def trapezoidal(t, values):
+    return np.sum(
+        0.5 * (values[:-1] + values[1:]) * np.diff(t)
+    )
+
+
+def launch_energy(ground_data, flight_data):
+    ground_energy = trapezoidal(
+        ground_data[:, 0], ground_data[:, 6]
+    )
+
+    flight_energy = trapezoidal(
+        flight_data[:, 0], flight_data[:, 6]
+    )
+
+    return ground_energy + flight_energy
+
+
+def release_height(p, method):
+    ground_data, ground_status = simulate_ground(p)
+
+    if ground_status != "Lift-off":
+        return np.nan
+
+    flight_data, flight_status = simulate_flight(
+        ground_data, p, method
+    )
+
+    if flight_status != "Released":
+        return np.nan
+
+    return flight_data[-1, 2]
+
+
+def convergence_test(p):
+    steps = np.array([0.2, 0.1, 0.05, 0.02, 0.01])
+
+    reference = release_height(
+        dict(p, dt=0.001), rk4_step
+    )
+
+    if not np.isfinite(reference):
+        print("Reference launch failed.")
+        return
+
+    fig, ax = plt.subplots()
+
+    print(f"\nReference height: {reference:.9f} m")
+    print("Method     dt (s)       Height (m)        Error (m)")
+
+    for name, method in [("Euler", euler_step), ("RK4", rk4_step)]:
+
+        heights = np.array([
+            release_height(dict(p, dt=dt), method)
+            for dt in steps
+        ])
+
+        errors = np.abs(heights - reference)
+
+        for dt, height, error in zip(steps, heights, errors):
+            print(
+                f"{name:6s} {dt:10.3f} "
+                f"{height:16.9f} {error:14.3e}"
+            )
+
+        valid = np.isfinite(errors) & (errors > 0)
+
+        ax.loglog(
+            steps[valid], errors[valid], "o-", label=name
+        )
+
+    ax.set_xlabel("Time step (s)")
+    ax.set_ylabel("Absolute release height error (m)")
+    ax.legend()
+    ax.grid(True, which="both")
+
+    plt.tight_layout()
+    plt.show()
+
 
 def main():
     ground_data, ground_status = simulate_ground(params)
@@ -315,15 +481,23 @@ def main():
     print(f"Lift-off time: {ground_data[-1, 0]:.2f} s")
     print(f"Ground distance: {ground_data[-1, 1]:.2f} m")
 
-    flight_data, flight_status = simulate_flight(ground_data, params)
+    flight_data, flight_status = simulate_flight(
+        ground_data, params
+    )
+
     print("Flight status:", flight_status)
 
     if flight_status == "Released":
         print(f"Release height: {flight_data[-1, 2]:.2f} m")
+
+        energy = launch_energy(ground_data, flight_data)
+        print(f"Cable work: {energy / 1e6:.3f} MJ")
+
     else:
         print(f"Height at stop: {flight_data[-1, 2]:.2f} m")
 
     plot_launch(ground_data, flight_data, params)
+    convergence_test(params)
 
 
 if __name__ == "__main__":
